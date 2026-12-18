@@ -57,12 +57,9 @@ func TestAFreshSignedProofIsAccepted(t *testing.T) {
 	brr := testIdentity(t)
 	a := fmt.Sprintf("%064x", 7)
 	tree := NewTree([]string{a, sameBucketAs(t, a)})
-	p, err := VerifyAnswer(answerFor(t, brr, tree, a, 2, testNow.Add(-time.Minute)), checkFor(brr))
-	if err != nil {
-		t.Fatalf("an honest answer was refused: %v", err)
-	}
-	if revoked, err := RevokedByProof(a, testPrefix, p); err != nil || !revoked {
-		t.Fatalf("revoked=%v err=%v", revoked, err)
+	revoked, _, err := VerifyAnswer(answerFor(t, brr, tree, a, 2, testNow.Add(-time.Minute)), a, checkFor(brr))
+	if err != nil || !revoked {
+		t.Fatalf("an honest answer: revoked=%v err=%v", revoked, err)
 	}
 }
 
@@ -75,19 +72,19 @@ func TestAReplayedStaleProofIsRefused(t *testing.T) {
 	other := sameBucketAs(t, a)
 	before := answerFor(t, brr, NewTree([]string{other}), a, 1, testNow.Add(-time.Hour))
 
-	_, err := VerifyAnswer(before, checkFor(brr))
+	_, _, err := VerifyAnswer(before, a, checkFor(brr))
 	if !errors.Is(err, ErrStale) {
 		t.Fatalf("an hour-old proof from before the revocation was not refused as stale: %v", err)
 	}
 
 	recent := answerFor(t, brr, NewTree([]string{other}), a, 1, testNow.Add(-time.Minute))
-	after, err := VerifyAnswer(answerFor(t, brr, NewTree([]string{other, a}), a, 2, testNow), checkFor(brr))
+	_, after, err := VerifyAnswer(answerFor(t, brr, NewTree([]string{other, a}), a, 2, testNow), a, checkFor(brr))
 	if err != nil {
 		t.Fatal(err)
 	}
 	c := checkFor(brr)
 	c.Last = SeenOf(after)
-	if _, err := VerifyAnswer(recent, c); !errors.Is(err, ErrStale) {
+	if _, _, err := VerifyAnswer(recent, a, c); !errors.Is(err, ErrStale) {
 		t.Fatalf("a proof from an older tree than one already seen was not refused: %v", err)
 	}
 }
@@ -106,7 +103,7 @@ func TestTheProofsTimeAndSequenceAreSigned(t *testing.T) {
 		if forged == string(old) {
 			t.Fatalf("%s: the edit did not apply", name)
 		}
-		if _, err := VerifyAnswer([]byte(forged), checkFor(brr)); err == nil {
+		if _, _, err := VerifyAnswer([]byte(forged), a, checkFor(brr)); err == nil {
 			t.Fatalf("a proof with %s changed after signing was accepted", name)
 		}
 	}
@@ -116,13 +113,13 @@ func TestTwoTreesUnderOneSequenceAreRefused(t *testing.T) {
 	brr := testIdentity(t)
 	a := fmt.Sprintf("%064x", 7)
 	other := sameBucketAs(t, a)
-	first, err := VerifyAnswer(answerFor(t, brr, NewTree([]string{other}), a, 3, testNow), checkFor(brr))
+	_, first, err := VerifyAnswer(answerFor(t, brr, NewTree([]string{other}), a, 3, testNow), a, checkFor(brr))
 	if err != nil {
 		t.Fatal(err)
 	}
 	c := checkFor(brr)
 	c.Last = SeenOf(first)
-	if _, err := VerifyAnswer(answerFor(t, brr, NewTree([]string{other, a}), a, 3, testNow), c); err == nil {
+	if _, _, err := VerifyAnswer(answerFor(t, brr, NewTree([]string{other, a}), a, 3, testNow), a, c); err == nil {
 		t.Fatal("a second tree under the same tree_seq was accepted")
 	}
 }
@@ -130,7 +127,7 @@ func TestTwoTreesUnderOneSequenceAreRefused(t *testing.T) {
 func TestAProofDatedAheadOfTheClockIsRefused(t *testing.T) {
 	brr := testIdentity(t)
 	a := fmt.Sprintf("%064x", 7)
-	if _, err := VerifyAnswer(answerFor(t, brr, NewTree(nil), a, 0, testNow.Add(time.Hour)), checkFor(brr)); err == nil {
+	if _, _, err := VerifyAnswer(answerFor(t, brr, NewTree(nil), a, 0, testNow.Add(time.Hour)), a, checkFor(brr)); err == nil {
 		t.Fatal("a proof dated an hour ahead was accepted")
 	}
 }
@@ -141,7 +138,7 @@ func TestAnAnswerSignedByAnotherKeyIsRefused(t *testing.T) {
 	brr, impostor := testIdentity(t), testIdentity(t)
 	a := fmt.Sprintf("%064x", 7)
 	forged := answerFor(t, impostor, NewTree(nil), a, 99, testNow)
-	if _, err := VerifyAnswer(forged, checkFor(brr)); err == nil {
+	if _, _, err := VerifyAnswer(forged, a, checkFor(brr)); err == nil {
 		t.Fatal("an answer signed by another key, naming that key, was accepted")
 	}
 	// Naming the real service while signing with another key fails too.
@@ -149,7 +146,7 @@ func TestAnAnswerSignedByAnotherKeyIsRefused(t *testing.T) {
 	_ = json.Unmarshal(forged, &ans)
 	ans["signed_by"] = brr.AID
 	relabelled, _ := json.Marshal(ans)
-	if _, err := VerifyAnswer(relabelled, checkFor(brr)); err == nil {
+	if _, _, err := VerifyAnswer(relabelled, a, checkFor(brr)); err == nil {
 		t.Fatal("an answer naming the service but signed by another key was accepted")
 	}
 }
@@ -160,7 +157,7 @@ func TestAProofOfAnotherVersionIsRefused(t *testing.T) {
 	p := proofFor(NewTree(nil), a)
 	p.IssuedAt = testNow.Format(time.RFC3339)
 	p.ProtocolVersion = "2.0"
-	if _, err := VerifyAnswer(signAnswer(t, brr, p), checkFor(brr)); err == nil {
+	if _, _, err := VerifyAnswer(signAnswer(t, brr, p), a, checkFor(brr)); err == nil {
 		t.Fatal("a proof of another protocol version was accepted")
 	}
 }
@@ -221,5 +218,36 @@ func TestABucketHasOneSpelling(t *testing.T) {
 		if _, err := ParseBucket(bad); err == nil {
 			t.Errorf("%q read as a bucket", bad)
 		}
+	}
+}
+
+// The registry named in the signed proof must be the one the verifier asked
+// about: a proof for another registry of the same service is refused.
+func TestAnAnswerForAnotherRegistryIsRefused(t *testing.T) {
+	brr := testIdentity(t)
+	a := fmt.Sprintf("%064x", 7)
+	p := proofFor(NewTree(nil), a)
+	p.RegistryPrefix = "EOtherRegistry"
+	p.IssuedAt = testNow.Format(time.RFC3339)
+	if _, _, err := VerifyAnswer(signAnswer(t, brr, p), a, checkFor(brr)); !errors.Is(err, errWrongRegistry) {
+		t.Fatalf("a proof for another registry gave %v", err)
+	}
+}
+
+// The answer is about the verifier's own identifier, so a proof for another
+// bucket cannot be used to answer for it.
+func TestAnAnswerForAnotherBucketIsRefused(t *testing.T) {
+	brr := testIdentity(t)
+	a := fmt.Sprintf("%064x", 7)
+	var other string
+	for i := 0; ; i++ {
+		other = fmt.Sprintf("c%063x", i)
+		if BucketOf(other) != BucketOf(a) {
+			break
+		}
+	}
+	body := answerFor(t, brr, NewTree([]string{other}), other, 1, testNow)
+	if _, _, err := VerifyAnswer(body, a, checkFor(brr)); !errors.Is(err, errWrongBucket) {
+		t.Fatalf("a proof for another bucket gave %v", err)
 	}
 }

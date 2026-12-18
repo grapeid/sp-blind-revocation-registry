@@ -1,5 +1,5 @@
 // Command live-verify runs the whole flow against a deployed registry: a new
-// issuer enrolls a new registry, issues and revokes a credential, then fetches
+// issuer enrolls a new registry and revokes a credential, then fetches
 // the bulk proof for the credential's bucket, by index, and checks the
 // revocation is in it, the proof is fresh, and it is signed by the brr_aid the
 // service's descriptor names.
@@ -62,16 +62,15 @@ func run(base string) error {
 	fmt.Println("OK enroll", prefix)
 
 	blinded := blind.BlindedID("EAcredLiveVerify"+prefix[:16], "registry-salt-live-verify")
-	for seq, eventType := range []string{"iss", "rev"} {
-		ev, err := is.Event(prefix, blinded, eventType, seq+1)
-		if err != nil {
-			return err
-		}
-		if err := post(base+"/registry/"+prefix+"/event", ev); err != nil {
-			return fmt.Errorf("event %s: %w", eventType, err)
-		}
-		fmt.Println("OK event", eventType)
+	// Only the revocation is sent: the registry is never told what was issued.
+	ev, err := is.Event(prefix, blinded, "rev", 1)
+	if err != nil {
+		return err
 	}
+	if err := post(base+"/registry/"+prefix+"/event", ev); err != nil {
+		return fmt.Errorf("event rev: %w", err)
+	}
+	fmt.Println("OK event rev")
 
 	// The registry's identifier comes from its descriptor, fetched before
 	// the proof: the proof must be signed by it, whatever the answer names.
@@ -91,13 +90,9 @@ func run(base string) error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("bulk-proof: %d %s", resp.StatusCode, body)
 	}
-	proof, err := merkle.VerifyAnswer(body, merkle.Check{
+	revoked, proof, err := merkle.VerifyAnswer(body, blinded, merkle.Check{
 		BRRAID: brrAID, RegistryPrefix: prefix, Now: time.Now(), MaxAge: merkle.DefaultMaxProofAge,
 	})
-	if err != nil {
-		return fmt.Errorf("bulk-proof: %w", err)
-	}
-	revoked, err := merkle.RevokedByProof(blinded, prefix, proof)
 	if err != nil {
 		return fmt.Errorf("bulk-proof: %w", err)
 	}

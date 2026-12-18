@@ -38,18 +38,18 @@ func serviceAID(t *testing.T, h http.Handler) string {
 
 // bulkProof asks for id's bucket by index, as a verifier does, and checks the
 // answer as a verifier does.
-func bulkProof(t *testing.T, h http.Handler, prefix, id string, last merkle.Seen) (merkle.BulkProof, error) {
+func bulkProof(t *testing.T, h http.Handler, prefix, id string, last merkle.Seen) (bool, merkle.BulkProof, error) {
 	t.Helper()
 	w := get(t, h, "/registry/"+prefix+"/bulk-proof?bucket="+strconv.FormatUint(merkle.BucketOf(id), 10))
 	if w.Code != http.StatusOK {
 		t.Fatalf("bulk-proof %d: %s", w.Code, w.Body.String())
 	}
-	return merkle.VerifyAnswer(w.Body.Bytes(), merkle.Check{
+	return merkle.VerifyAnswer(w.Body.Bytes(), id, merkle.Check{
 		BRRAID: serviceAID(t, h), RegistryPrefix: prefix, Now: time.Now(), Last: last,
 	})
 }
 
-// An issuer enrolls a registry, issues and revokes a credential, and a
+// An issuer enrolls a registry and revokes a credential, and a
 // verifier finds the revocation in a bulk proof it asked for by bucket.
 func TestBRRSteelThread(t *testing.T) {
 	h, _ := newRegistry(t)
@@ -58,14 +58,9 @@ func TestBRRSteelThread(t *testing.T) {
 	mustSend(t, h, "/registry/enroll", is.enrolment(prefix, inception))
 
 	blinded := blind.BlindedID("EAcredSteelThread123456789012345678901234", "registry-salt-private-acdc-attr")
-	mustSend(t, h, "/registry/"+prefix+"/event", is.event(prefix, blinded, "iss", "1"))
-	mustSend(t, h, "/registry/"+prefix+"/event", is.event(prefix, blinded, "rev", "2"))
+	mustSend(t, h, "/registry/"+prefix+"/event", is.event(prefix, blinded, "rev", "1"))
 
-	proof, err := bulkProof(t, h, prefix, blinded, merkle.Seen{})
-	if err != nil {
-		t.Fatalf("bulk proof does not verify: %v", err)
-	}
-	revoked, err := merkle.RevokedByProof(blinded, prefix, proof)
+	revoked, proof, err := bulkProof(t, h, prefix, blinded, merkle.Seen{})
 	if err != nil {
 		t.Fatalf("bulk proof does not verify: %v", err)
 	}
@@ -83,7 +78,6 @@ func TestABulkProofSignsItsTimeAndSequence(t *testing.T) {
 	prefix, inception := is.registry()
 	mustSend(t, h, "/registry/enroll", is.enrolment(prefix, inception))
 	blinded := blind.BlindedID("EAcredReplay", "salt")
-	mustSend(t, h, "/registry/"+prefix+"/event", is.event(prefix, blinded, "iss", "1"))
 
 	bucket := "/registry/" + prefix + "/bulk-proof?bucket=" + strconv.FormatUint(merkle.BucketOf(blinded), 10)
 	before := get(t, h, bucket).Body.Bytes()
@@ -102,14 +96,14 @@ func TestABulkProofSignsItsTimeAndSequence(t *testing.T) {
 	}
 
 	mustSend(t, h, "/registry/"+prefix+"/event", is.event(prefix, blinded, "rev", "2"))
-	after, err := bulkProof(t, h, prefix, blinded, merkle.Seen{})
+	revoked, after, err := bulkProof(t, h, prefix, blinded, merkle.Seen{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if revoked, _ := merkle.RevokedByProof(blinded, prefix, after); !revoked {
+	if !revoked {
 		t.Fatal("the revocation is not in the newer proof")
 	}
-	_, err = merkle.VerifyAnswer(before, merkle.Check{
+	_, _, err = merkle.VerifyAnswer(before, blinded, merkle.Check{
 		BRRAID: serviceAID(t, h), RegistryPrefix: prefix, Now: time.Now(), Last: merkle.SeenOf(after),
 	})
 	if err == nil {
@@ -141,5 +135,23 @@ func TestTheRegistryRefusesARequestCarryingAnID(t *testing.T) {
 	}
 	if w := get(t, h, "/registry/"+prefix+"/bulk-proof?bucket=127"); w.Code != http.StatusOK {
 		t.Fatalf("a request by bucket index gave %d", w.Code)
+	}
+}
+
+// The registry is never told what was issued: knowing every issued credential
+// would tell it how many share each bucket, and so which credential a bucket
+// index names when few do.
+func TestTheRegistryRefusesAnIssuedEvent(t *testing.T) {
+	h, _ := newRegistry(t)
+	is := newIssuer(t)
+	prefix, inception := is.registry()
+	mustSend(t, h, "/registry/enroll", is.enrolment(prefix, inception))
+	if w := send(t, h, "/registry/"+prefix+"/event", is.event(prefix, blind.BlindedID("EAcredIss", "salt"), "iss", "1")); w.Code != http.StatusBadRequest {
+		t.Fatalf("an iss event gave %d: %s", w.Code, w.Body.String())
+	}
+	var d map[string]any
+	_ = json.Unmarshal(get(t, h, "/.well-known/brr-service.json").Body.Bytes(), &d)
+	if _, ok := d["min_bucket_leaves"]; ok {
+		t.Fatal("the descriptor still promises a bucket size nothing enforces")
 	}
 }

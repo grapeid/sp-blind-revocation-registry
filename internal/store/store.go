@@ -20,19 +20,17 @@ func Open(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "brr.db"))
+	// The pragmas are in the connection string so every pooled connection
+	// gets them: run once with Exec, busy_timeout reached only one, and the
+	// others failed at once with SQLITE_BUSY under concurrent writes.
+	db, err := sql.Open("sqlite", filepath.Join(dir, "brr.db")+
+		"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)")
 	if err != nil {
 		return nil, err
 	}
-	for _, p := range []string{
-		"PRAGMA journal_mode=WAL",
-		"PRAGMA busy_timeout=5000",
-		"PRAGMA foreign_keys=ON",
-	} {
-		if _, err := db.Exec(p); err != nil {
-			db.Close()
-			return nil, err
-		}
+	if err := db.Ping(); err != nil {
+		db.Close()
+		return nil, err
 	}
 	s := &Store{db: db}
 	if err := s.migrate(); err != nil {
@@ -91,8 +89,14 @@ CREATE TABLE IF NOT EXISTS anchor_log (
 		return err
 	}
 	if has == 0 {
-		_, err = s.db.Exec(`ALTER TABLE registries ADD COLUMN tree_seq INTEGER NOT NULL DEFAULT 0`)
+		if _, err := s.db.Exec(`ALTER TABLE registries ADD COLUMN tree_seq INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
 	}
+	// Protocol 3.0 takes no iss events: knowing every issued credential told
+	// the registry how many shared each bucket, and so which credential a
+	// bucket index named. Those already held are forgotten.
+	_, err = s.db.Exec(`DELETE FROM accumulator_entries WHERE event_type <> 'revoked'`)
 	return err
 }
 
@@ -162,7 +166,13 @@ func (s *Store) GetRegistry(prefix string) (*Registry, error) {
 	return &r, nil
 }
 
-func (s *Store) InsertEvent(prefix, blindedID, eventType string, seq int) error {
+// Revoke records that blindedID is revoked in the registry. It is the only
+// event the registry keeps: it is never told which credentials were issued,
+// so it does not know how many share a bucket. tree_seq goes up only when the
+// revoked set changes, so a revocation sent again (an issuer retrying, or
+// somebody replaying a captured event) leaves the tree and its sequence as
+// they were.
+func (s *Store) Revoke(prefix, blindedID string, seq int) error {
 	now := time.Now().UTC().Format(time.RFC3339)
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -170,33 +180,24 @@ func (s *Store) InsertEvent(prefix, blindedID, eventType string, seq int) error 
 	}
 	defer tx.Rollback()
 
-	if eventType == "rev" {
-		_, err = tx.Exec(`
-			INSERT INTO accumulator_entries (registry_prefix, blinded_id, event_type, sequence_number, inserted_at)
-			VALUES (?, ?, 'revoked', ?, ?)
-			ON CONFLICT(registry_prefix, blinded_id) DO UPDATE SET
-				event_type='revoked', sequence_number=excluded.sequence_number, inserted_at=excluded.inserted_at`,
-			prefix, blindedID, seq, now)
-	} else {
-		// iss events recorded for sync audit; revocation check uses revoked set only.
-		_, err = tx.Exec(`
-			INSERT INTO accumulator_entries (registry_prefix, blinded_id, event_type, sequence_number, inserted_at)
-			VALUES (?, ?, 'issued', ?, ?)
-			ON CONFLICT(registry_prefix, blinded_id) DO UPDATE SET
-				event_type=CASE WHEN accumulator_entries.event_type='revoked' THEN 'revoked' ELSE 'issued' END,
-				sequence_number=excluded.sequence_number`,
-			prefix, blindedID, seq, now)
-	}
+	res, err := tx.Exec(`
+		INSERT INTO accumulator_entries (registry_prefix, blinded_id, event_type, sequence_number, inserted_at)
+		VALUES (?, ?, 'revoked', ?, ?)
+		ON CONFLICT(registry_prefix, blinded_id) DO NOTHING`,
+		prefix, blindedID, seq, now)
 	if err != nil {
 		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil
 	}
 	_, err = tx.Exec(`UPDATE registries SET last_sync_seq=? WHERE registry_prefix=? AND last_sync_seq < ?`,
 		seq, prefix, seq)
 	if err != nil {
 		return err
 	}
-	// Every accepted event moves the tree on, in the same transaction as the
-	// event, so a proof never pairs a tree with another tree's sequence.
+	// The tree moves on in the same transaction as the revocation, so a
+	// proof never pairs a tree with another tree's sequence.
 	_, err = tx.Exec(`UPDATE registries SET tree_seq = tree_seq + 1 WHERE registry_prefix=?`, prefix)
 	if err != nil {
 		return err

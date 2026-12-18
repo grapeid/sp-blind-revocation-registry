@@ -55,8 +55,9 @@ type Check struct {
 	Last Seen
 }
 
-// VerifyAnswer checks a bulk-proof answer and returns the proof it carries.
-// It refuses an answer that is:
+// VerifyAnswer checks a bulk-proof answer and answers whether blindedIDHex,
+// the verifier's own blinded identifier, is revoked. It also returns the
+// proof, for SeenOf. It refuses an answer that is:
 //
 //   - signed by anybody but c.BRRAID, or whose signature does not verify;
 //   - for another registry, or another protocol version;
@@ -64,11 +65,23 @@ type Check struct {
 //     more than MaxClockSkew;
 //   - from a tree older than the last one seen (a lower tree_seq), or a
 //     different tree under the same tree_seq;
-//   - a proof that fails VerifyBulkProof.
+//   - a proof that fails VerifyBulkProof, or covers a bucket other than
+//     blindedIDHex's own (RevokedByProof).
 //
-// The caller then answers from the proof with RevokedByProof, and remembers
-// SeenOf(proof) for the next check.
-func VerifyAnswer(body []byte, c Check) (BulkProof, error) {
+// The caller remembers SeenOf(proof) for the next check.
+func VerifyAnswer(body []byte, blindedIDHex string, c Check) (bool, BulkProof, error) {
+	p, err := verifyAnswer(body, c)
+	if err != nil {
+		return false, BulkProof{}, err
+	}
+	revoked, err := RevokedByProof(blindedIDHex, c.RegistryPrefix, p)
+	if err != nil {
+		return false, BulkProof{}, err
+	}
+	return revoked, p, nil
+}
+
+func verifyAnswer(body []byte, c Check) (BulkProof, error) {
 	var a Answer
 	if err := json.Unmarshal(body, &a); err != nil {
 		return BulkProof{}, fmt.Errorf("the answer does not parse: %w", err)

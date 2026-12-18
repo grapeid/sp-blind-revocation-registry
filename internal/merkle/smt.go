@@ -15,9 +15,8 @@ import (
 const ProtocolVersion = "3.0"
 
 const (
-	TreeDepth       = 32
-	MinBucketLeaves = 100
-	BucketDepth     = 7
+	TreeDepth   = 32
+	BucketDepth = 7
 )
 
 var zeroHashes [TreeDepth + 1][32]byte

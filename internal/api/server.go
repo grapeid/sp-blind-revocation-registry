@@ -72,7 +72,6 @@ func (s *Server) handleDescriptor(w http.ResponseWriter, r *http.Request) {
 		"anchoring_enabled":     anchor.Enabled(),
 		"anchoring_chains":      []string{},
 		"bulk_proofs_supported": true,
-		"min_bucket_leaves":     merkle.MinBucketLeaves,
 		"rate_limits":           map[string]int{"bulk_proofs_per_minute": 1000},
 	})
 }
@@ -414,8 +413,15 @@ func (s *Server) handleEvent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid body")
 		return
 	}
-	if req.BlindedID == "" || (req.EventType != "iss" && req.EventType != "rev") {
-		writeErr(w, http.StatusBadRequest, "blinded_id and event_type (iss|rev) required")
+	if req.EventType == "iss" {
+		// The registry is never told what was issued: the issued set is what
+		// would tell it how many credentials share a bucket, and so which
+		// one a verifier's bucket index names.
+		writeErr(w, http.StatusBadRequest, "iss events are not taken; send only rev")
+		return
+	}
+	if req.BlindedID == "" || req.EventType != "rev" {
+		writeErr(w, http.StatusBadRequest, "blinded_id and event_type rev required")
 		return
 	}
 	seq, err := strconv.Atoi(req.SequenceNumber)
@@ -432,7 +438,7 @@ func (s *Server) handleEvent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "issuer signature invalid: "+err.Error())
 		return
 	}
-	if err := s.Store.InsertEvent(prefix, req.BlindedID, req.EventType, seq); err != nil {
+	if err := s.Store.Revoke(prefix, req.BlindedID, seq); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
