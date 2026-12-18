@@ -24,7 +24,8 @@ import (
 	"github.com/grapeid/sp-common/verify"
 )
 
-const ProtocolVersion = "2.0"
+// ProtocolVersion is the bulk-proof protocol this service speaks.
+const ProtocolVersion = merkle.ProtocolVersion
 
 type Server struct {
 	Store    *store.Store
@@ -50,8 +51,9 @@ func (s *Server) Router() chi.Router {
 
 	r.Post("/registry/enroll", s.handleEnroll)
 	r.Post("/registry/{prefix}/event", s.handleEvent)
+	// There is no lookup by identifier: a verifier asks for a bucket by its
+	// index, so the registry never learns which credential is checked.
 	r.Get("/registry/{prefix}/bulk-proof", s.handleBulkProof)
-	r.Get("/registry/{prefix}/proof/{blinded_id}", s.handleSingleProof)
 
 	return r
 }
@@ -70,7 +72,6 @@ func (s *Server) handleDescriptor(w http.ResponseWriter, r *http.Request) {
 		"anchoring_enabled":     anchor.Enabled(),
 		"anchoring_chains":      []string{},
 		"bulk_proofs_supported": true,
-		"min_bucket_leaves":     merkle.MinBucketLeaves,
 		"rate_limits":           map[string]int{"bulk_proofs_per_minute": 1000},
 	})
 }
@@ -412,8 +413,15 @@ func (s *Server) handleEvent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid body")
 		return
 	}
-	if req.BlindedID == "" || (req.EventType != "iss" && req.EventType != "rev") {
-		writeErr(w, http.StatusBadRequest, "blinded_id and event_type (iss|rev) required")
+	if req.EventType == "iss" {
+		// The registry is never told what was issued: the issued set is what
+		// would tell it how many credentials share a bucket, and so which
+		// one a verifier's bucket index names.
+		writeErr(w, http.StatusBadRequest, "iss events are not taken; send only rev")
+		return
+	}
+	if req.BlindedID == "" || req.EventType != "rev" {
+		writeErr(w, http.StatusBadRequest, "blinded_id and event_type rev required")
 		return
 	}
 	seq, err := strconv.Atoi(req.SequenceNumber)
@@ -430,7 +438,7 @@ func (s *Server) handleEvent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "issuer signature invalid: "+err.Error())
 		return
 	}
-	if err := s.Store.InsertEvent(prefix, req.BlindedID, req.EventType, seq); err != nil {
+	if err := s.Store.Revoke(prefix, req.BlindedID, seq); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -446,50 +454,54 @@ func (s *Server) handleEvent(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleBulkProof answers with the signed proof for one bucket, named by its
+// index in the query (bucket=N, 0 to 127). The verifier computes the index
+// itself (merkle.BucketOf), so nothing it sends names the identifier it is
+// checking. Any other query parameter is refused, so a client still sending
+// an identifier fails loudly instead of leaking it on every check.
+//
+// The proof carries the registry's tree_seq and the time it is signed, both
+// inside the signature, so a verifier can refuse a proof replayed after a
+// revocation (merkle.VerifyAnswer).
 func (s *Server) handleBulkProof(w http.ResponseWriter, r *http.Request) {
 	prefix := chi.URLParam(r, "prefix")
-	hint := r.URL.Query().Get("bucket_hint")
+	query := r.URL.Query()
+	for name := range query {
+		if name != "bucket" {
+			writeErr(w, http.StatusBadRequest, "the only query parameter is bucket, the bucket's index")
+			return
+		}
+	}
+	if len(query["bucket"]) != 1 {
+		writeErr(w, http.StatusBadRequest, "bucket, the bucket's index, is required once")
+		return
+	}
+	bucket, err := merkle.ParseBucket(query.Get("bucket"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bucket: "+err.Error())
+		return
+	}
 	reg, err := s.Store.GetRegistry(prefix)
 	if err != nil || reg == nil {
 		writeErr(w, http.StatusNotFound, "registry not enrolled")
 		return
 	}
-	revoked, err := s.Store.RevokedIDs(prefix)
+	revoked, seq, err := s.Store.RevokedSnapshot(prefix)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeErr(w, http.StatusInternalServerError, "could not read the registry")
 		return
 	}
-	tree := merkle.NewTree(revoked)
-	target := hint
-	if target == "" && len(revoked) > 0 {
-		target = revoked[0]
-	}
-	if target == "" {
-		target = "0000000000000000000000000000000000000000000000000000000000000000"
-	}
-	proof := tree.BulkProofFor(target)
+	proof := merkle.NewTree(revoked).BulkProofForBucket(bucket)
 	proof.RegistryPrefix = prefix
-	payload, _ := json.Marshal(proof)
-	sig := s.Identity.Sign(payload)
-	jsonOK(w, map[string]interface{}{
-		"proof": proof, "brr_signature": sig, "signed_by": s.Identity.AID,
-		"issued_at": time.Now().UTC().Format(time.RFC3339),
-	})
-}
-
-func (s *Server) handleSingleProof(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("X-BRR-Privacy-Warning", "non-private — use bulk-proof for verifier pipeline")
-	prefix := chi.URLParam(r, "prefix")
-	blindedID := chi.URLParam(r, "blinded_id")
-	revoked, err := s.Store.RevokedIDs(prefix)
+	proof.TreeSeq = seq
+	proof.IssuedAt = time.Now().UTC().Truncate(time.Second).Format(time.RFC3339)
+	payload, err := json.Marshal(proof)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeErr(w, http.StatusInternalServerError, "could not encode the proof")
 		return
 	}
-	revokedFlag := merkle.IsRevoked(blindedID, revoked)
 	jsonOK(w, map[string]interface{}{
-		"registry_prefix": prefix, "blinded_id": blindedID,
-		"revoked": revokedFlag, "warning": "utility endpoint only — verifiers must use bulk-proof",
+		"proof": json.RawMessage(payload), "brr_signature": s.Identity.Sign(payload), "signed_by": s.Identity.AID,
 	})
 }
 

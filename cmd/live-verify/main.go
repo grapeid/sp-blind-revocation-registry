@@ -1,6 +1,8 @@
 // Command live-verify runs the whole flow against a deployed registry: a new
-// issuer enrolls a new registry, issues and revokes a credential, then fetches
-// a bulk proof and checks the revocation is in it and signed by the registry.
+// issuer enrolls a new registry and revokes a credential, then fetches
+// the bulk proof for the credential's bucket, by index, and checks the
+// revocation is in it, the proof is fresh, and it is signed by the brr_aid the
+// service's descriptor names.
 //
 //	go run ./cmd/live-verify https://your-brr.example
 //
@@ -10,19 +12,18 @@ package main
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/grapeid/sp-blind-revocation-registry/internal/blind"
 	"github.com/grapeid/sp-blind-revocation-registry/internal/merkle"
 	"github.com/grapeid/sp-blind-revocation-registry/internal/testissuer"
-	"github.com/grapeid/sp-common/decode"
 )
 
 var client = &http.Client{Timeout: 30 * time.Second}
@@ -61,18 +62,26 @@ func run(base string) error {
 	fmt.Println("OK enroll", prefix)
 
 	blinded := blind.BlindedID("EAcredLiveVerify"+prefix[:16], "registry-salt-live-verify")
-	for seq, eventType := range []string{"iss", "rev"} {
-		ev, err := is.Event(prefix, blinded, eventType, seq+1)
-		if err != nil {
-			return err
-		}
-		if err := post(base+"/registry/"+prefix+"/event", ev); err != nil {
-			return fmt.Errorf("event %s: %w", eventType, err)
-		}
-		fmt.Println("OK event", eventType)
+	// Only the revocation is sent: the registry is never told what was issued.
+	ev, err := is.Event(prefix, blinded, "rev", 1)
+	if err != nil {
+		return err
 	}
+	if err := post(base+"/registry/"+prefix+"/event", ev); err != nil {
+		return fmt.Errorf("event rev: %w", err)
+	}
+	fmt.Println("OK event rev")
 
-	resp, err := client.Get(base + "/registry/" + prefix + "/bulk-proof?bucket_hint=" + blinded)
+	// The registry's identifier comes from its descriptor, fetched before
+	// the proof: the proof must be signed by it, whatever the answer names.
+	brrAID, err := descriptor(base)
+	if err != nil {
+		return fmt.Errorf("descriptor: %w", err)
+	}
+	// The bucket is computed here and only its index is sent, so the registry
+	// never sees the identifier being checked.
+	bucket := strconv.FormatUint(merkle.BucketOf(blinded), 10)
+	resp, err := client.Get(base + "/registry/" + prefix + "/bulk-proof?bucket=" + bucket)
 	if err != nil {
 		return fmt.Errorf("bulk-proof: %w", err)
 	}
@@ -81,44 +90,45 @@ func run(base string) error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("bulk-proof: %d %s", resp.StatusCode, body)
 	}
-	var out struct {
-		Proof        json.RawMessage `json:"proof"`
-		BRRSignature string          `json:"brr_signature"`
-		SignedBy     string          `json:"signed_by"`
-	}
-	if err := json.Unmarshal(body, &out); err != nil {
-		return fmt.Errorf("bulk-proof: %w", err)
-	}
-	var proof merkle.BulkProof
-	if err := json.Unmarshal(out.Proof, &proof); err != nil {
-		return fmt.Errorf("bulk-proof: %w", err)
-	}
-	// The registry's identifier is its verifying key, so the proof is
-	// checked with nothing but what came with it.
-	key, _, err := decode.Ed25519KeyQB64(out.SignedBy)
-	if err != nil {
-		return fmt.Errorf("bulk-proof: signed_by %q is not a key identifier: %w", out.SignedBy, err)
-	}
-	sig, err := decode.Ed25519Signature(out.BRRSignature)
-	if err != nil {
-		return fmt.Errorf("bulk-proof: %w", err)
-	}
-	var compact bytes.Buffer
-	if err := json.Compact(&compact, out.Proof); err != nil {
-		return err
-	}
-	if !ed25519.Verify(key, compact.Bytes(), sig) {
-		return fmt.Errorf("bulk-proof: the registry's signature over the proof does not verify")
-	}
-	revoked, err := merkle.RevokedByProof(blinded, prefix, proof)
+	revoked, proof, err := merkle.VerifyAnswer(body, blinded, merkle.Check{
+		BRRAID: brrAID, RegistryPrefix: prefix, Now: time.Now(), MaxAge: merkle.DefaultMaxProofAge,
+	})
 	if err != nil {
 		return fmt.Errorf("bulk-proof: %w", err)
 	}
 	if !revoked {
 		return fmt.Errorf("bulk-proof: the revoked id is not in revoked_ids")
 	}
-	fmt.Println("OK bulk-proof, signed by", out.SignedBy)
+	fmt.Println("OK bulk-proof, signed by", brrAID, "at tree_seq", proof.TreeSeq)
 	return nil
+}
+
+// descriptor reads the registry service's identifier (brr_aid) from its
+// /.well-known/brr-service.json, and refuses a service that speaks another
+// protocol version.
+func descriptor(base string) (string, error) {
+	resp, err := client.Get(base + "/.well-known/brr-service.json")
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("%d", resp.StatusCode)
+	}
+	var d struct {
+		BRRAID          string `json:"brr_aid"`
+		ProtocolVersion string `json:"protocol_version"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&d); err != nil {
+		return "", err
+	}
+	if d.ProtocolVersion != merkle.ProtocolVersion {
+		return "", fmt.Errorf("the service speaks protocol %q, this checks %q", d.ProtocolVersion, merkle.ProtocolVersion)
+	}
+	if d.BRRAID == "" {
+		return "", fmt.Errorf("the service names no brr_aid")
+	}
+	return d.BRRAID, nil
 }
 
 func post(url string, body any) error {
