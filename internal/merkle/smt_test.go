@@ -8,7 +8,7 @@ func TestBulkProofRoundTrip(t *testing.T) {
 		"fedcba0987654321fedcba0987654321fedcba0987654321fedcba0987654321",
 	}
 	tree := NewTree(revoked)
-	proof := tree.BulkProofFor(revoked[0])
+	proof := tree.BulkProofForBucket(BucketOf(revoked[0]))
 	proof.RegistryPrefix = "ERegTest"
 	if !VerifyBulkProof(proof) {
 		t.Fatal("proof does not compose to its root")

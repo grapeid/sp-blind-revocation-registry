@@ -80,7 +80,18 @@ CREATE TABLE IF NOT EXISTS anchor_log (
 		return err
 	}
 	if has == 0 {
-		_, err = s.db.Exec(`ALTER TABLE registries ADD COLUMN issuer_kel TEXT NOT NULL DEFAULT ''`)
+		if _, err := s.db.Exec(`ALTER TABLE registries ADD COLUMN issuer_kel TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	// tree_seq arrived with protocol 3.0: the count of events a registry has
+	// accepted, signed into every bulk proof so a verifier can refuse one
+	// older than the last it saw. It only ever goes up.
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('registries') WHERE name='tree_seq'`).Scan(&has); err != nil {
+		return err
+	}
+	if has == 0 {
+		_, err = s.db.Exec(`ALTER TABLE registries ADD COLUMN tree_seq INTEGER NOT NULL DEFAULT 0`)
 	}
 	return err
 }
@@ -184,11 +195,42 @@ func (s *Store) InsertEvent(prefix, blindedID, eventType string, seq int) error 
 	if err != nil {
 		return err
 	}
+	// Every accepted event moves the tree on, in the same transaction as the
+	// event, so a proof never pairs a tree with another tree's sequence.
+	_, err = tx.Exec(`UPDATE registries SET tree_seq = tree_seq + 1 WHERE registry_prefix=?`, prefix)
+	if err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
+// RevokedSnapshot returns the revoked identifiers of a registry and its
+// tree_seq, read in one transaction so the two belong to the same tree.
+func (s *Store) RevokedSnapshot(prefix string) ([]string, uint64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback()
+	var seq uint64
+	if err := tx.QueryRow(`SELECT tree_seq FROM registries WHERE registry_prefix=?`, prefix).Scan(&seq); err != nil {
+		return nil, 0, err
+	}
+	ids, err := revokedIDs(tx, prefix)
+	if err != nil {
+		return nil, 0, err
+	}
+	return ids, seq, tx.Commit()
+}
+
 func (s *Store) RevokedIDs(prefix string) ([]string, error) {
-	rows, err := s.db.Query(`
+	return revokedIDs(s.db, prefix)
+}
+
+func revokedIDs(q interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, prefix string) ([]string, error) {
+	rows, err := q.Query(`
 		SELECT blinded_id FROM accumulator_entries
 		WHERE registry_prefix=? AND event_type='revoked' ORDER BY blinded_id`, prefix)
 	if err != nil {

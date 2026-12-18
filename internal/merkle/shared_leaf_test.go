@@ -7,10 +7,10 @@ import (
 
 const testPrefix = "ERegTest"
 
-// proofFor is the proof the server sends: BulkProofFor with the registry
+// proofFor is the proof the server sends for id's bucket, with the registry
 // prefix filled in.
 func proofFor(tree *Tree, id string) BulkProof {
-	p := tree.BulkProofFor(id)
+	p := tree.BulkProofForBucket(BucketOf(id))
 	p.RegistryPrefix = testPrefix
 	return p
 }
@@ -83,15 +83,15 @@ func TestSharedLeafRootIgnoresOrderAndRepeats(t *testing.T) {
 	}
 }
 
-// A leaf holding one identifier hashes as it always has, so the root of any
-// tree in which no two identifiers share an index is unchanged.
+// A leaf holding one identifier hashes as leafHash does. The root is the
+// protocol 3.0 vector: inner nodes carry the "brr:node:" domain.
 func TestSingleIdLeavesKeepTheirRoot(t *testing.T) {
 	ids := []string{
 		"a1b2c3d4e5f6789012345678901234567890abcdef1234567890abcdef123456",
 		"fedcba0987654321fedcba0987654321fedcba0987654321fedcba0987654321",
 	}
 	tree := NewTree(ids)
-	if got := encode32(tree.Root()); got != "073ba93cef48cea76808a28dadb40b660de96781383b64b7c374f7d2689efb12" {
+	if got := encode32(tree.Root()); got != "3fd23c72d5ea695a9644a5adbb6453cb8aba77fb4c47b36eafa7a47c4d4e2b88" {
 		t.Fatalf("root changed: %s", got)
 	}
 	for _, id := range ids {

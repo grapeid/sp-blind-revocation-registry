@@ -64,3 +64,33 @@ func TestAnEnrolledRegistryIsNotOverwritten(t *testing.T) {
 		t.Fatalf("the registry changed hands: %+v", reg)
 	}
 }
+
+// tree_seq goes up with every accepted event, and is read with the revoked
+// set it belongs to.
+func TestTreeSeqGoesUpWithEveryEvent(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.Enroll("EREG", "EISS", "key", "kel"); err != nil {
+		t.Fatal(err)
+	}
+	var last uint64
+	for i, ev := range []struct{ id, kind string }{{"a", "iss"}, {"a", "rev"}, {"b", "rev"}, {"b", "rev"}} {
+		if err := st.InsertEvent("EREG", ev.id, ev.kind, i+1); err != nil {
+			t.Fatal(err)
+		}
+		ids, seq, err := st.RevokedSnapshot("EREG")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if seq != last+1 {
+			t.Fatalf("after event %d tree_seq is %d, was %d", i+1, seq, last)
+		}
+		last = seq
+		if i == 3 && len(ids) != 2 {
+			t.Fatalf("revoked %v", ids)
+		}
+	}
+}

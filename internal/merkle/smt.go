@@ -4,9 +4,15 @@ import (
 	"encoding/binary"
 	"errors"
 	"sort"
+	"strconv"
 
 	"github.com/zeebo/blake3"
 )
+
+// ProtocolVersion is the bulk-proof format this package builds and checks.
+// It is signed inside every proof, so a proof is never read under another
+// version's rules.
+const ProtocolVersion = "3.0"
 
 const (
 	TreeDepth       = 32
@@ -27,12 +33,18 @@ func leafHash(blindedIDHex string) [32]byte {
 	return blake3.Sum256(append([]byte("brr:leaf:"), []byte(blindedIDHex)...))
 }
 
+// nodeHash hashes an inner node under its own domain, "brr:node:", so the
+// preimage of an inner node can never be read as a leaf, a leaf set or the
+// empty leaf, each of which has its own prefix.
 func nodeHash(left, right [32]byte) [32]byte {
-	buf := make([]byte, 64)
-	copy(buf[:32], left[:])
-	copy(buf[32:], right[:])
+	buf := make([]byte, 0, len(nodeDomain)+64)
+	buf = append(buf, nodeDomain...)
+	buf = append(buf, left[:]...)
+	buf = append(buf, right[:]...)
 	return blake3.Sum256(buf)
 }
+
+const nodeDomain = "brr:node:"
 
 // leafSetHash commits to every identifier that shares one leaf index.
 // A leaf holding one identifier hashes exactly as leafHash does, so the
@@ -96,6 +108,23 @@ func bucketIndex(leafIdx uint64) uint64 {
 	return leafIdx >> (TreeDepth - BucketDepth)
 }
 
+// BucketOf is the bucket a verifier asks the registry for when it checks
+// blindedIDHex. It is computed by the verifier, and only the bucket index is
+// sent, so the registry never sees the identifier being checked.
+func BucketOf(blindedIDHex string) uint64 {
+	return bucketIndex(leafIndex(blindedIDHex))
+}
+
+// ParseBucket reads a bucket index as the registry receives it: decimal, in
+// its one spelling (no sign, no leading zero), and below 2^BucketDepth.
+func ParseBucket(s string) (uint64, error) {
+	b, err := strconv.ParseUint(s, 10, 64)
+	if err != nil || b >= 1<<BucketDepth || strconv.FormatUint(b, 10) != s {
+		return 0, errBadBucket
+	}
+	return b, nil
+}
+
 func (t *Tree) Root() [32]byte {
 	return t.compute(0, 0)
 }
@@ -131,20 +160,29 @@ func (t *Tree) computeSpan(base uint64, depth int, keys []uint64) [32]byte {
 // SubtreeRoot is the node at depth BucketDepth that covers the whole bucket,
 // RevokedIDs is every revoked identifier in that bucket in ascending order,
 // and Siblings carries SubtreeRoot to MerkleRoot, nearest the bucket first.
+//
+// TreeSeq and IssuedAt are inside the signed bytes, so an old proof cannot be
+// passed off as a new one: TreeSeq is the registry's count of accepted
+// events, which never goes down, and IssuedAt is when the registry signed
+// this proof (RFC 3339, UTC, whole seconds). See VerifyAnswer.
 type BulkProof struct {
-	RegistryPrefix string   `json:"registry_prefix"`
-	MerkleRoot     string   `json:"merkle_root"`
-	BucketIndex    uint64   `json:"bucket_index"`
-	BucketStart    uint64   `json:"bucket_start"`
-	BucketEnd      uint64   `json:"bucket_end"`
-	RevokedIDs     []string `json:"revoked_ids"`
-	SubtreeRoot    string   `json:"subtree_root"`
-	Siblings       []string `json:"siblings"`
+	ProtocolVersion string   `json:"protocol_version"`
+	RegistryPrefix  string   `json:"registry_prefix"`
+	TreeSeq         uint64   `json:"tree_seq"`
+	IssuedAt        string   `json:"issued_at"`
+	MerkleRoot      string   `json:"merkle_root"`
+	BucketIndex     uint64   `json:"bucket_index"`
+	BucketStart     uint64   `json:"bucket_start"`
+	BucketEnd       uint64   `json:"bucket_end"`
+	RevokedIDs      []string `json:"revoked_ids"`
+	SubtreeRoot     string   `json:"subtree_root"`
+	Siblings        []string `json:"siblings"`
 }
 
-func (t *Tree) BulkProofFor(blindedIDHex string) BulkProof {
-	idx := leafIndex(blindedIDHex)
-	bucket := bucketIndex(idx)
+// BulkProofForBucket is the proof for one bucket, which the verifier names by
+// index (BucketOf). The registry fills in RegistryPrefix, TreeSeq and
+// IssuedAt before signing it. bucket must be below 2^BucketDepth.
+func (t *Tree) BulkProofForBucket(bucket uint64) BulkProof {
 	start := bucket << (TreeDepth - BucketDepth)
 	end := start + (1 << (TreeDepth - BucketDepth))
 
@@ -159,13 +197,14 @@ func (t *Tree) BulkProofFor(blindedIDHex string) BulkProof {
 	sort.Strings(revoked)
 
 	return BulkProof{
-		MerkleRoot:  encode32(t.Root()),
-		BucketIndex: bucket,
-		BucketStart: start,
-		BucketEnd:   end,
-		RevokedIDs:  revoked,
-		SubtreeRoot: encode32(t.compute(start, BucketDepth)),
-		Siblings:    t.siblingsForBucket(start, BucketDepth),
+		ProtocolVersion: ProtocolVersion,
+		MerkleRoot:      encode32(t.Root()),
+		BucketIndex:     bucket,
+		BucketStart:     start,
+		BucketEnd:       end,
+		RevokedIDs:      revoked,
+		SubtreeRoot:     encode32(t.compute(start, BucketDepth)),
+		Siblings:        t.siblingsForBucket(start, BucketDepth),
 	}
 }
 
@@ -195,8 +234,12 @@ func IsRevoked(blindedIDHex string, revoked []string) bool {
 // revoked_ids is strictly ascending, every listed identifier falls in the
 // bucket, the listed identifiers rebuild subtree_root exactly (so none can
 // be left out or added), and the siblings carry subtree_root to the root.
-// It does not check the registry's signature over the proof.
+// It does not check the registry's signature over the proof, nor how fresh
+// the proof is: VerifyAnswer does both.
 func VerifyBulkProof(proof BulkProof) bool {
+	if proof.ProtocolVersion != ProtocolVersion {
+		return false
+	}
 	subDepth := TreeDepth - BucketDepth
 	if proof.BucketIndex >= 1<<BucketDepth ||
 		proof.BucketStart != proof.BucketIndex<<subDepth ||
@@ -241,9 +284,9 @@ func VerifyBulkProof(proof BulkProof) bool {
 // absent.
 //
 // The answer is only as good as the proof's merkle_root: it checks nothing
-// about who produced that root. The caller must first verify the registry's
-// signature over the proof (the compact JSON of the proof object) against
-// the registry's own key.
+// about who produced that root, or when. The caller must first check the
+// answer the proof came in with VerifyAnswer, which checks the registry's
+// signature, its signer and the proof's age and sequence.
 func RevokedByProof(blindedIDHex, registryPrefix string, proof BulkProof) (bool, error) {
 	if proof.RegistryPrefix != registryPrefix {
 		return false, errWrongRegistry
@@ -258,6 +301,7 @@ func RevokedByProof(blindedIDHex, registryPrefix string, proof BulkProof) (bool,
 }
 
 var (
+	errBadBucket     = errors.New("a bucket is a decimal index below 128")
 	errBadProof      = errors.New("bulk proof does not verify")
 	errWrongBucket   = errors.New("bulk proof covers another bucket")
 	errWrongRegistry = errors.New("bulk proof is for another registry")
@@ -308,9 +352,9 @@ func decode32(hexStr string) ([32]byte, error) {
 				v |= c - '0'
 			case c >= 'a' && c <= 'f':
 				v |= c - 'a' + 10
-			case c >= 'A' && c <= 'F':
-				v |= c - 'A' + 10
 			default:
+				// Lower case only: a hash has one spelling, so the
+				// signed bytes of a proof have one form too.
 				return out, errInvalidHex
 			}
 		}
