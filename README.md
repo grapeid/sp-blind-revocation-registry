@@ -33,7 +33,9 @@ eight bytes, big-endian, of `BLAKE3("brr:leaf:" || id)`, and its bucket is the t
 7 bits of that index. A leaf keeps every revoked identifier whose index it is:
 one identifier hashes as `BLAKE3("brr:leaf:" || id)`; two or more hash as
 `BLAKE3("brr:leafset:" || len(id) || id || …)` over the identifiers in ascending
-order, each length eight bytes big-endian. A bulk proof carries the whole bucket:
+order, each length eight bytes big-endian. An inner node is `BLAKE3(left || right)`
+over the two 32-byte child hashes. An empty leaf is `BLAKE3("brr:empty:0")`, and
+an empty node one level up is the inner-node hash of two empty nodes below it. A bulk proof carries the whole bucket:
 `revoked_ids` is every revoked identifier in it, ascending; `subtree_root` is the
 bucket's node at depth 7; `siblings` are the 7 hashes that carry it to
 `merkle_root`, nearest the bucket first. A verifier rebuilds `subtree_root` from
