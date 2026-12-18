@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -19,6 +20,11 @@ type Store struct {
 func Open(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
+	}
+	// The path ends up in a connection string, where '?' starts the options
+	// and '#' is read as a fragment.
+	if strings.ContainsAny(dir, "?#") {
+		return nil, fmt.Errorf("the data directory %q contains '?' or '#', which cannot be used in it", dir)
 	}
 	// The pragmas are in the connection string so every pooled connection
 	// gets them: run once with Exec, busy_timeout reached only one, and the
@@ -96,8 +102,22 @@ CREATE TABLE IF NOT EXISTS anchor_log (
 	// Protocol 3.0 takes no iss events: knowing every issued credential told
 	// the registry how many shared each bucket, and so which credential a
 	// bucket index named. Those already held are forgotten.
-	_, err = s.db.Exec(`DELETE FROM accumulator_entries WHERE event_type <> 'revoked'`)
-	return err
+	res, err := s.db.Exec(`DELETE FROM accumulator_entries WHERE event_type <> 'revoked'`)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		// Deleted rows stay in free pages and the write-ahead log until
+		// overwritten. Rebuild the file and empty the log once, so the
+		// forgotten identifiers leave the disk.
+		if _, err := s.db.Exec(`VACUUM`); err != nil {
+			return err
+		}
+		if _, err := s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type Registry struct {
@@ -183,7 +203,9 @@ func (s *Store) Revoke(prefix, blindedID string, seq int) error {
 	res, err := tx.Exec(`
 		INSERT INTO accumulator_entries (registry_prefix, blinded_id, event_type, sequence_number, inserted_at)
 		VALUES (?, ?, 'revoked', ?, ?)
-		ON CONFLICT(registry_prefix, blinded_id) DO NOTHING`,
+		ON CONFLICT(registry_prefix, blinded_id) DO UPDATE SET
+			event_type='revoked', sequence_number=excluded.sequence_number, inserted_at=excluded.inserted_at
+		WHERE accumulator_entries.event_type <> 'revoked'`,
 		prefix, blindedID, seq, now)
 	if err != nil {
 		return err

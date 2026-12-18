@@ -47,8 +47,9 @@ of `BLAKE3("brr:leaf:" || id)`, and its bucket is the top 7 bits of that index.
   over its two 32-byte child hashes. An empty leaf is `BLAKE3("brr:empty:0")`, and an empty
   node is the inner-node hash of two empty nodes one level below it.
 - **The proof.** `protocol_version` is `"3.0"`. `registry_prefix` is the registry.
-  `tree_seq` goes up by one with every event the registry accepts and never
-  goes down, so a later tree never has a lower one. `issued_at` is when the registry
+  `tree_seq` goes up by one each time the revoked set changes, and only then (a
+  revocation sent again leaves it as it was). It never goes down, so a later
+  tree never has a lower one. `issued_at` is when the registry
   signed this proof, RFC 3339 in UTC to the whole second (`2026-12-18T12:00:00Z`).
   `bucket_index` is the bucket, `bucket_start` its first leaf index
   (`bucket_index << 25`) and `bucket_end` one past its last
