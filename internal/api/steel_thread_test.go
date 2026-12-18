@@ -33,7 +33,7 @@ func TestBRRSteelThread(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	revoked, err := merkle.RevokedByProof(blinded, resp.Proof)
+	revoked, err := merkle.RevokedByProof(blinded, prefix, resp.Proof)
 	if err != nil {
 		t.Fatalf("bulk proof does not verify: %v", err)
 	}

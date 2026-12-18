@@ -5,6 +5,16 @@ import (
 	"testing"
 )
 
+const testPrefix = "ERegTest"
+
+// proofFor is the proof the server sends: BulkProofFor with the registry
+// prefix filled in.
+func proofFor(tree *Tree, id string) BulkProof {
+	p := tree.BulkProofFor(id)
+	p.RegistryPrefix = testPrefix
+	return p
+}
+
 // sharedLeafPair finds two distinct 64-hex identifiers with the same 32-bit
 // leaf index, deterministically. By the birthday bound this takes on the
 // order of 2^16 hashes.
@@ -49,8 +59,8 @@ func TestTwoIdsSharingALeafAreBothRevoked(t *testing.T) {
 	}
 	tree := NewTree([]string{a, b})
 	for _, id := range []string{a, b} {
-		proof := tree.BulkProofFor(id)
-		revoked, err := RevokedByProof(id, proof)
+		proof := proofFor(tree, id)
+		revoked, err := RevokedByProof(id, testPrefix, proof)
 		if err != nil {
 			t.Fatalf("%s: proof refused: %v", id, err)
 		}
@@ -85,7 +95,7 @@ func TestSingleIdLeavesKeepTheirRoot(t *testing.T) {
 		t.Fatalf("root changed: %s", got)
 	}
 	for _, id := range ids {
-		if !VerifyBulkProof(tree.BulkProofFor(id)) {
+		if !VerifyBulkProof(proofFor(tree, id)) {
 			t.Fatalf("proof for %s does not verify", id)
 		}
 	}
@@ -112,7 +122,7 @@ func TestBulkProofRefusesTampering(t *testing.T) {
 	a, b := sharedLeafPair(t)
 	c := sameBucketAs(t, a, b)
 	tree := NewTree([]string{a, b, c})
-	good := tree.BulkProofFor(a)
+	good := proofFor(tree, a)
 	if !VerifyBulkProof(good) {
 		t.Fatal("honest proof refused")
 	}
@@ -138,7 +148,7 @@ func TestBulkProofRefusesTampering(t *testing.T) {
 		},
 		"add an id": func(p *BulkProof) {
 			p.RevokedIDs = append(append([]string{}, p.RevokedIDs...), sameBucketAs(t, a, b, c))
-			p.RevokedIDs = NewTree(p.RevokedIDs).BulkProofFor(a).RevokedIDs
+			p.RevokedIDs = proofFor(NewTree(p.RevokedIDs), a).RevokedIDs
 		},
 		"repeat an id": func(p *BulkProof) {
 			p.RevokedIDs = append([]string{p.RevokedIDs[0]}, p.RevokedIDs...)
@@ -169,7 +179,7 @@ func TestBulkProofRefusesTampering(t *testing.T) {
 		if VerifyBulkProof(p) {
 			t.Errorf("%s: tampered proof accepted", name)
 		}
-		if _, err := RevokedByProof(a, p); err == nil {
+		if _, err := RevokedByProof(a, testPrefix, p); err == nil {
 			t.Errorf("%s: RevokedByProof answered from a tampered proof", name)
 		}
 	}
@@ -178,7 +188,7 @@ func TestBulkProofRefusesTampering(t *testing.T) {
 func TestProofFromAnotherBucketIsRefused(t *testing.T) {
 	a, b := sharedLeafPair(t)
 	tree := NewTree([]string{a, b})
-	proof := tree.BulkProofFor(a)
+	proof := proofFor(tree, a)
 	var other string
 	for i := 0; ; i++ {
 		other = fmt.Sprintf("c%063x", i)
@@ -186,7 +196,7 @@ func TestProofFromAnotherBucketIsRefused(t *testing.T) {
 			break
 		}
 	}
-	if _, err := RevokedByProof(other, proof); err == nil {
+	if _, err := RevokedByProof(other, testPrefix, proof); err == nil {
 		t.Fatal("a proof for another bucket answered for this identifier")
 	}
 }
@@ -194,7 +204,7 @@ func TestProofFromAnotherBucketIsRefused(t *testing.T) {
 func TestNotRevokedIdAtASharedLeafChecksAsNotRevoked(t *testing.T) {
 	a, b := sharedLeafPair(t)
 	tree := NewTree([]string{a})
-	revoked, err := RevokedByProof(b, tree.BulkProofFor(b))
+	revoked, err := RevokedByProof(b, testPrefix, proofFor(tree, b))
 	if err != nil {
 		t.Fatalf("proof refused: %v", err)
 	}
@@ -205,7 +215,7 @@ func TestNotRevokedIdAtASharedLeafChecksAsNotRevoked(t *testing.T) {
 
 func TestEmptyTreeProofVerifies(t *testing.T) {
 	id := fmt.Sprintf("%064x", 7)
-	revoked, err := RevokedByProof(id, NewTree(nil).BulkProofFor(id))
+	revoked, err := RevokedByProof(id, testPrefix, proofFor(NewTree(nil), id))
 	if err != nil || revoked {
 		t.Fatalf("empty registry: revoked=%v err=%v", revoked, err)
 	}
@@ -247,11 +257,11 @@ func TestTreeAgreesWithPlainReference(t *testing.T) {
 		t.Fatal("root differs from the reference")
 	}
 	for _, id := range ids {
-		p := tree.BulkProofFor(id)
+		p := proofFor(tree, id)
 		if p.SubtreeRoot != encode32(refNode(leaves, p.BucketStart, BucketDepth)) {
 			t.Fatalf("bucket %d: subtree root differs from the reference", p.BucketIndex)
 		}
-		revoked, err := RevokedByProof(id, p)
+		revoked, err := RevokedByProof(id, testPrefix, p)
 		if err != nil || !revoked {
 			t.Fatalf("%s: revoked=%v err=%v", id, revoked, err)
 		}
@@ -267,8 +277,17 @@ func TestSharedLeafBothListedInRevokedIDs(t *testing.T) {
 	a, b := sharedLeafPair(t)
 	tree := NewTree([]string{a, b})
 	for _, id := range []string{a, b} {
-		if !IsRevoked(id, tree.BulkProofFor(id).RevokedIDs) {
+		if !IsRevoked(id, proofFor(tree, id).RevokedIDs) {
 			t.Fatalf("%s is missing from revoked_ids", id)
 		}
+	}
+}
+
+func TestProofForAnotherRegistryIsRefused(t *testing.T) {
+	a, b := sharedLeafPair(t)
+	p := proofFor(NewTree([]string{a, b}), a)
+	p.RegistryPrefix = "EOtherRegistry"
+	if _, err := RevokedByProof(a, testPrefix, p); err == nil {
+		t.Fatal("a proof for another registry answered")
 	}
 }

@@ -27,6 +27,9 @@ import (
 
 var client = &http.Client{Timeout: 30 * time.Second}
 
+// maxProofBytes bounds what is read of a bulk-proof answer.
+const maxProofBytes = 8 << 20
+
 func main() {
 	if len(os.Args) != 2 {
 		fmt.Fprintln(os.Stderr, "usage: live-verify <registry base URL>")
@@ -74,7 +77,7 @@ func run(base string) error {
 		return fmt.Errorf("bulk-proof: %w", err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxProofBytes))
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("bulk-proof: %d %s", resp.StatusCode, body)
 	}
@@ -89,13 +92,6 @@ func run(base string) error {
 	var proof merkle.BulkProof
 	if err := json.Unmarshal(out.Proof, &proof); err != nil {
 		return fmt.Errorf("bulk-proof: %w", err)
-	}
-	revoked, err := merkle.RevokedByProof(blinded, proof)
-	if err != nil {
-		return fmt.Errorf("bulk-proof: %w", err)
-	}
-	if !revoked {
-		return fmt.Errorf("bulk-proof: the revoked id is not in revoked_ids")
 	}
 	// The registry's identifier is its verifying key, so the proof is
 	// checked with nothing but what came with it.
@@ -113,6 +109,13 @@ func run(base string) error {
 	}
 	if !ed25519.Verify(key, compact.Bytes(), sig) {
 		return fmt.Errorf("bulk-proof: the registry's signature over the proof does not verify")
+	}
+	revoked, err := merkle.RevokedByProof(blinded, prefix, proof)
+	if err != nil {
+		return fmt.Errorf("bulk-proof: %w", err)
+	}
+	if !revoked {
+		return fmt.Errorf("bulk-proof: the revoked id is not in revoked_ids")
 	}
 	fmt.Println("OK bulk-proof, signed by", out.SignedBy)
 	return nil

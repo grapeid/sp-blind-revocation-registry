@@ -234,11 +234,20 @@ func VerifyBulkProof(proof BulkProof) bool {
 	return recomputed == root
 }
 
-// RevokedByProof answers whether blindedIDHex is revoked according to a bulk
-// proof. It refuses a proof that fails VerifyBulkProof, and one whose bucket
-// is not the identifier's own, since such a proof cannot show the
-// identifier absent.
-func RevokedByProof(blindedIDHex string, proof BulkProof) (bool, error) {
+// RevokedByProof answers whether blindedIDHex is revoked in the registry
+// registryPrefix according to a bulk proof. It refuses a proof that fails
+// VerifyBulkProof, one that names another registry, and one whose bucket is
+// not the identifier's own, since such a proof cannot show the identifier
+// absent.
+//
+// The answer is only as good as the proof's merkle_root: it checks nothing
+// about who produced that root. The caller must first verify the registry's
+// signature over the proof (the compact JSON of the proof object) against
+// the registry's own key.
+func RevokedByProof(blindedIDHex, registryPrefix string, proof BulkProof) (bool, error) {
+	if proof.RegistryPrefix != registryPrefix {
+		return false, errWrongRegistry
+	}
 	if !VerifyBulkProof(proof) {
 		return false, errBadProof
 	}
@@ -249,8 +258,9 @@ func RevokedByProof(blindedIDHex string, proof BulkProof) (bool, error) {
 }
 
 var (
-	errBadProof    = errors.New("bulk proof does not verify")
-	errWrongBucket = errors.New("bulk proof covers another bucket")
+	errBadProof      = errors.New("bulk proof does not verify")
+	errWrongBucket   = errors.New("bulk proof covers another bucket")
+	errWrongRegistry = errors.New("bulk proof is for another registry")
 )
 
 func composeToRoot(subRoot [32]byte, bucketStart uint64, siblings []string, depth int) [32]byte {

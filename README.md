@@ -28,20 +28,36 @@ In short:
 - **Blockchain anchoring is optional** and off by default.
 
 **Bulk proofs (protocol version 2.0).** The tree is a sparse Merkle tree of depth
-32 hashed with BLAKE3. An identifier's leaf index is the low 32 bits of the first
-eight bytes, big-endian, of `BLAKE3("brr:leaf:" || id)`, and its bucket is the top
-7 bits of that index. A leaf keeps every revoked identifier whose index it is:
-one identifier hashes as `BLAKE3("brr:leaf:" || id)`; two or more hash as
-`BLAKE3("brr:leafset:" || len(id) || id || …)` over the identifiers in ascending
-order, each length eight bytes big-endian. An inner node is `BLAKE3(left || right)`
-over the two 32-byte child hashes. An empty leaf is `BLAKE3("brr:empty:0")`, and
-an empty node one level up is the inner-node hash of two empty nodes below it. A bulk proof carries the whole bucket:
-`revoked_ids` is every revoked identifier in it, ascending; `subtree_root` is the
-bucket's node at depth 7; `siblings` are the 7 hashes that carry it to
-`merkle_root`, nearest the bucket first. A verifier rebuilds `subtree_root` from
-`revoked_ids`, so an identifier left out or added fails, then composes it to the
-signed root (`merkle.RevokedByProof`). Proofs from version 1.0 do not verify
-under 2.0.
+32 hashed with BLAKE3; the root is depth 0 and the leaves depth 32. An identifier
+is hashed as the bytes of its text (the 64 hex characters, not the 32 bytes they
+encode). Its leaf index is the low 32 bits of the first eight bytes, big-endian,
+of `BLAKE3("brr:leaf:" || id)`, and its bucket is the top 7 bits of that index.
+
+- **Leaves.** A leaf keeps every revoked identifier whose index it is. One
+  identifier hashes as `BLAKE3("brr:leaf:" || id)`. Two or more hash as
+  `BLAKE3("brr:leafset:" || len(id) || id || …)`, the identifiers in bytewise
+  ascending order and each length eight bytes big-endian.
+- **Inner and empty nodes.** An inner node is `BLAKE3(left || right)` over its two
+  32-byte child hashes. An empty leaf is `BLAKE3("brr:empty:0")`, and an empty
+  node is the inner-node hash of two empty nodes one level below it.
+- **The proof.** `bucket_index` is the bucket, `bucket_start` its first leaf index
+  (`bucket_index << 25`) and `bucket_end` one past its last
+  (`bucket_start + 2^25`). `revoked_ids` is every revoked identifier in the
+  bucket, in bytewise ascending order with no repeats. `subtree_root` is the
+  bucket's node at depth 7. `siblings` are the 7 hashes that carry it to
+  `merkle_root`, nearest the bucket first: at step i (from 0), bit i of
+  `bucket_index` is 0 when the running hash is the left child. Hashes are 64
+  lower-case hex characters. The registry signs the compact JSON of the proof
+  object with its own key.
+- **Checking one.** A verifier first checks the registry's signature over the
+  proof and that `registry_prefix` is the registry it asked about. It then
+  rebuilds `subtree_root` from `revoked_ids` (so an identifier left out or added
+  fails), checks every listed identifier and its own fall in the bucket, and
+  composes `subtree_root` through `siblings` to `merkle_root`. In this
+  repository, `merkle.RevokedByProof` does every step after the signature.
+
+Proofs from version 1.0 do not verify under 2.0; a verifier learns the version
+from `/.well-known/brr-service.json`.
 
 ## API
 
