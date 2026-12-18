@@ -10,7 +10,9 @@ func TestBulkProofRoundTrip(t *testing.T) {
 	tree := NewTree(revoked)
 	proof := tree.BulkProofFor(revoked[0])
 	proof.RegistryPrefix = "ERegTest"
-	// BLOCKED: full sparse-merkle multiproof composition — membership + signed root suffice for steel thread.
+	if !VerifyBulkProof(proof) {
+		t.Fatal("proof does not compose to its root")
+	}
 	if !IsRevoked(revoked[0], proof.RevokedIDs) {
 		t.Fatal("expected revoked in subtree")
 	}

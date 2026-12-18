@@ -2,6 +2,7 @@ package merkle
 
 import (
 	"encoding/binary"
+	"errors"
 	"sort"
 
 	"github.com/zeebo/blake3"
@@ -33,16 +34,56 @@ func nodeHash(left, right [32]byte) [32]byte {
 	return blake3.Sum256(buf)
 }
 
-// Tree is a sparse Merkle tree over revoked blinded identifiers.
+// leafSetHash commits to every identifier that shares one leaf index.
+// A leaf holding one identifier hashes exactly as leafHash does, so the
+// root of a tree in which no two identifiers share an index is unchanged.
+// Two or more are hashed in ascending order, each preceded by its length
+// as eight big-endian bytes, under a domain that differs from
+// "brr:leaf:" at its ninth byte, so a set can never be read as one
+// identifier or as another set.
+func leafSetHash(ids []string) [32]byte {
+	if len(ids) == 1 {
+		return leafHash(ids[0])
+	}
+	h := blake3.New()
+	_, _ = h.Write([]byte("brr:leafset:"))
+	var n [8]byte
+	for _, id := range ids {
+		binary.BigEndian.PutUint64(n[:], uint64(len(id)))
+		_, _ = h.Write(n[:])
+		_, _ = h.Write([]byte(id))
+	}
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+// Tree is a sparse Merkle tree over revoked blinded identifiers. Each leaf
+// holds the ascending, duplicate-free set of every identifier whose index
+// it is, so two identifiers sharing a 32-bit index are both kept.
 type Tree struct {
-	entries map[uint64]string
+	entries map[uint64][]string
+	keys    []uint64 // the occupied leaf indexes, ascending
 }
 
 func NewTree(revoked []string) *Tree {
-	t := &Tree{entries: map[uint64]string{}}
+	t := &Tree{entries: map[uint64][]string{}}
+	seen := map[string]bool{}
 	for _, id := range revoked {
-		t.entries[leafIndex(id)] = id
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		idx := leafIndex(id)
+		if _, ok := t.entries[idx]; !ok {
+			t.keys = append(t.keys, idx)
+		}
+		t.entries[idx] = append(t.entries[idx], id)
 	}
+	for _, ids := range t.entries {
+		sort.Strings(ids)
+	}
+	sort.Slice(t.keys, func(i, j int) bool { return t.keys[i] < t.keys[j] })
 	return t
 }
 
@@ -55,54 +96,41 @@ func bucketIndex(leafIdx uint64) uint64 {
 	return leafIdx >> (TreeDepth - BucketDepth)
 }
 
-func (t *Tree) hasEntryInSubtree(prefix uint64, depth int) bool {
-	shift := TreeDepth - depth
-	bucket := prefix >> shift
-	for idx := range t.entries {
-		if idx>>shift == bucket {
-			return true
-		}
-	}
-	return false
-}
-
 func (t *Tree) Root() [32]byte {
-	if len(t.entries) == 0 {
-		return zeroHashes[TreeDepth]
-	}
 	return t.compute(0, 0)
 }
 
+// compute returns the hash of the node at depth whose leaves are the
+// indexes sharing prefix's top depth bits.
 func (t *Tree) compute(prefix uint64, depth int) [32]byte {
-	if depth == TreeDepth {
-		if id, ok := t.entries[prefix]; ok {
-			return leafHash(id)
-		}
-		return zeroHashes[0]
-	}
-	shift := TreeDepth - depth - 1
-	leftPrefix := prefix
-	rightPrefix := prefix | (1 << shift)
-	leftEmpty := !t.hasEntryInSubtree(leftPrefix, depth+1)
-	rightEmpty := !t.hasEntryInSubtree(rightPrefix, depth+1)
-	if leftEmpty && rightEmpty {
+	width := uint64(1) << (TreeDepth - depth)
+	base := prefix &^ (width - 1)
+	lo := sort.Search(len(t.keys), func(i int) bool { return t.keys[i] >= base })
+	hi := sort.Search(len(t.keys), func(i int) bool { return t.keys[i] >= base+width })
+	return t.computeSpan(base, depth, t.keys[lo:hi])
+}
+
+// computeSpan hashes the node at depth starting at base, given exactly the
+// occupied indexes under it.
+func (t *Tree) computeSpan(base uint64, depth int, keys []uint64) [32]byte {
+	if len(keys) == 0 {
 		return zeroHashes[TreeDepth-depth]
 	}
-	var left, right [32]byte
-	if leftEmpty {
-		left = zeroHashes[TreeDepth-depth-1]
-	} else {
-		left = t.compute(leftPrefix, depth+1)
+	if depth == TreeDepth {
+		return leafSetHash(t.entries[base])
 	}
-	if rightEmpty {
-		right = zeroHashes[TreeDepth-depth-1]
-	} else {
-		right = t.compute(rightPrefix, depth+1)
-	}
-	return nodeHash(left, right)
+	right := base | 1<<(TreeDepth-depth-1)
+	split := sort.Search(len(keys), func(i int) bool { return keys[i] >= right })
+	return nodeHash(
+		t.computeSpan(base, depth+1, keys[:split]),
+		t.computeSpan(right, depth+1, keys[split:]),
+	)
 }
 
 // BulkProof is a herd-privacy subtree for local verifier finalization.
+// SubtreeRoot is the node at depth BucketDepth that covers the whole bucket,
+// RevokedIDs is every revoked identifier in that bucket in ascending order,
+// and Siblings carries SubtreeRoot to MerkleRoot, nearest the bucket first.
 type BulkProof struct {
 	RegistryPrefix string   `json:"registry_prefix"`
 	MerkleRoot     string   `json:"merkle_root"`
@@ -120,17 +148,15 @@ func (t *Tree) BulkProofFor(blindedIDHex string) BulkProof {
 	start := bucket << (TreeDepth - BucketDepth)
 	end := start + (1 << (TreeDepth - BucketDepth))
 
-	var revoked []string
-	for i := start; i < end; i++ {
-		if id, ok := t.entries[i]; ok {
-			revoked = append(revoked, id)
+	revoked := []string{}
+	lo := sort.Search(len(t.keys), func(i int) bool { return t.keys[i] >= start })
+	for _, k := range t.keys[lo:] {
+		if k >= end {
+			break
 		}
+		revoked = append(revoked, t.entries[k]...)
 	}
 	sort.Strings(revoked)
-
-	subDepth := TreeDepth - BucketDepth
-	subRoot := t.compute(start, subDepth)
-	siblings := t.siblingsForBucket(start, subDepth)
 
 	return BulkProof{
 		MerkleRoot:  encode32(t.Root()),
@@ -138,19 +164,19 @@ func (t *Tree) BulkProofFor(blindedIDHex string) BulkProof {
 		BucketStart: start,
 		BucketEnd:   end,
 		RevokedIDs:  revoked,
-		SubtreeRoot: encode32(subRoot),
-		Siblings:    siblings,
+		SubtreeRoot: encode32(t.compute(start, BucketDepth)),
+		Siblings:    t.siblingsForBucket(start, BucketDepth),
 	}
 }
 
 func (t *Tree) siblingsForBucket(start uint64, depth int) []string {
-	var siblings []string
+	siblings := []string{}
 	prefix := start
 	for d := depth; d > 0; d-- {
 		shift := TreeDepth - d
 		sibPrefix := prefix ^ (1 << shift)
 		siblings = append(siblings, encode32(t.compute(sibPrefix, d)))
-		prefix >>= 1
+		prefix &^= 1 << shift
 	}
 	return siblings
 }
@@ -164,13 +190,43 @@ func IsRevoked(blindedIDHex string, revoked []string) bool {
 	return false
 }
 
-// VerifyBulkProof checks subtree composes to the signed merkle root.
+// VerifyBulkProof checks that a bulk proof is internally consistent and
+// composes to its merkle root: the bucket fields agree with each other,
+// revoked_ids is strictly ascending, every listed identifier falls in the
+// bucket, the listed identifiers rebuild subtree_root exactly (so none can
+// be left out or added), and the siblings carry subtree_root to the root.
+// It does not check the registry's signature over the proof.
 func VerifyBulkProof(proof BulkProof) bool {
+	subDepth := TreeDepth - BucketDepth
+	if proof.BucketIndex >= 1<<BucketDepth ||
+		proof.BucketStart != proof.BucketIndex<<subDepth ||
+		proof.BucketEnd != proof.BucketStart+(1<<subDepth) {
+		return false
+	}
+	if len(proof.Siblings) != BucketDepth {
+		return false
+	}
+	for _, sib := range proof.Siblings {
+		if _, err := decode32(sib); err != nil {
+			return false
+		}
+	}
+	for i, id := range proof.RevokedIDs {
+		if i > 0 && proof.RevokedIDs[i-1] >= id {
+			return false
+		}
+		if bucketIndex(leafIndex(id)) != proof.BucketIndex {
+			return false
+		}
+	}
 	subRoot, err := decode32(proof.SubtreeRoot)
 	if err != nil {
 		return false
 	}
-	recomputed := composeToRoot(subRoot, proof.BucketStart, proof.Siblings, TreeDepth-BucketDepth)
+	if NewTree(proof.RevokedIDs).compute(proof.BucketStart, BucketDepth) != subRoot {
+		return false
+	}
+	recomputed := composeToRoot(subRoot, proof.BucketStart, proof.Siblings, BucketDepth)
 	root, err := decode32(proof.MerkleRoot)
 	if err != nil {
 		return false
@@ -178,11 +234,40 @@ func VerifyBulkProof(proof BulkProof) bool {
 	return recomputed == root
 }
 
-func composeToRoot(subRoot [32]byte, bucketStart uint64, siblings []string, subDepth int) [32]byte {
+// RevokedByProof answers whether blindedIDHex is revoked in the registry
+// registryPrefix according to a bulk proof. It refuses a proof that fails
+// VerifyBulkProof, one that names another registry, and one whose bucket is
+// not the identifier's own, since such a proof cannot show the identifier
+// absent.
+//
+// The answer is only as good as the proof's merkle_root: it checks nothing
+// about who produced that root. The caller must first verify the registry's
+// signature over the proof (the compact JSON of the proof object) against
+// the registry's own key.
+func RevokedByProof(blindedIDHex, registryPrefix string, proof BulkProof) (bool, error) {
+	if proof.RegistryPrefix != registryPrefix {
+		return false, errWrongRegistry
+	}
+	if !VerifyBulkProof(proof) {
+		return false, errBadProof
+	}
+	if bucketIndex(leafIndex(blindedIDHex)) != proof.BucketIndex {
+		return false, errWrongBucket
+	}
+	return IsRevoked(blindedIDHex, proof.RevokedIDs), nil
+}
+
+var (
+	errBadProof      = errors.New("bulk proof does not verify")
+	errWrongBucket   = errors.New("bulk proof covers another bucket")
+	errWrongRegistry = errors.New("bulk proof is for another registry")
+)
+
+func composeToRoot(subRoot [32]byte, bucketStart uint64, siblings []string, depth int) [32]byte {
 	cur := subRoot
 	prefix := bucketStart
 	for i, sibHex := range siblings {
-		d := subDepth - i
+		d := depth - i
 		if d <= 0 {
 			break
 		}
