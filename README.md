@@ -47,12 +47,17 @@ of `BLAKE3("brr:leaf:" || id)`, and its bucket is the top 7 bits of that index.
   bucket's node at depth 7. `siblings` are the 7 hashes that carry it to
   `merkle_root`, nearest the bucket first: at step i (from 0), bit i of
   `bucket_index` is 0 when the running hash is the left child. Hashes are 64
-  lower-case hex characters. The registry signs the compact JSON of the proof
-  object with its own key.
-- **Checking one.** A verifier first checks the registry's signature over the
-  proof and that `registry_prefix` is the registry it asked about. It then
-  rebuilds `subtree_root` from `revoked_ids` (so an identifier left out or added
-  fails), checks every listed identifier and its own fall in the bucket, and
+  lower-case hex characters.
+- **The answer.** `GET /registry/{prefix}/bulk-proof` answers with `proof` (the
+  object above), `brr_signature` and `signed_by`. `brr_signature` is the Ed25519
+  signature, unpadded base64url, over the bytes of `proof` exactly as received
+  with whitespace removed (its fields in the order listed in `merkle.BulkProof`;
+  do not re-serialise it). `signed_by` is the service's identifier.
+- **Checking one.** A verifier first checks that `signed_by` is the service
+  identifier it already holds for this service (`brr_aid`), that `brr_signature`
+  verifies under that key, and that `registry_prefix` is the registry it asked
+  about. It then rebuilds `subtree_root` from `revoked_ids` (so an identifier
+  left out or added fails), checks every listed identifier and its own fall in the bucket, and
   composes `subtree_root` through `siblings` to `merkle_root`. In this
   repository, `merkle.RevokedByProof` does every step after the signature.
 
