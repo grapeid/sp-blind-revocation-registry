@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/grapeid/sp-blind-revocation-registry/internal/blind"
+	"github.com/grapeid/sp-blind-revocation-registry/internal/merkle"
 )
 
 // An issuer enrolls a registry, issues and revokes a credential, and a
@@ -27,17 +28,16 @@ func TestBRRSteelThread(t *testing.T) {
 		t.Fatalf("bulk-proof %d: %s", w.Code, w.Body.String())
 	}
 	var resp struct {
-		Proof struct {
-			RevokedIDs []string `json:"revoked_ids"`
-		} `json:"proof"`
+		Proof merkle.BulkProof `json:"proof"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range resp.Proof.RevokedIDs {
-		if id == blinded {
-			return
-		}
+	revoked, err := merkle.RevokedByProof(blinded, resp.Proof)
+	if err != nil {
+		t.Fatalf("bulk proof does not verify: %v", err)
 	}
-	t.Fatalf("revoked blinded id not in bulk proof: %v", resp.Proof.RevokedIDs)
+	if !revoked {
+		t.Fatalf("revoked blinded id not in bulk proof: %v", resp.Proof.RevokedIDs)
+	}
 }

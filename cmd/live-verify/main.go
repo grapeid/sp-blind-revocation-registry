@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/grapeid/sp-blind-revocation-registry/internal/blind"
+	"github.com/grapeid/sp-blind-revocation-registry/internal/merkle"
 	"github.com/grapeid/sp-blind-revocation-registry/internal/testissuer"
 	"github.com/grapeid/sp-common/decode"
 )
@@ -85,17 +86,15 @@ func run(base string) error {
 	if err := json.Unmarshal(body, &out); err != nil {
 		return fmt.Errorf("bulk-proof: %w", err)
 	}
-	var proof struct {
-		RevokedIDs []string `json:"revoked_ids"`
-	}
+	var proof merkle.BulkProof
 	if err := json.Unmarshal(out.Proof, &proof); err != nil {
 		return fmt.Errorf("bulk-proof: %w", err)
 	}
-	found := false
-	for _, id := range proof.RevokedIDs {
-		found = found || id == blinded
+	revoked, err := merkle.RevokedByProof(blinded, proof)
+	if err != nil {
+		return fmt.Errorf("bulk-proof: %w", err)
 	}
-	if !found {
+	if !revoked {
 		return fmt.Errorf("bulk-proof: the revoked id is not in revoked_ids")
 	}
 	// The registry's identifier is its verifying key, so the proof is

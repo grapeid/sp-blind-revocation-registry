@@ -24,7 +24,7 @@ import (
 	"github.com/grapeid/sp-common/verify"
 )
 
-const ProtocolVersion = "1.0"
+const ProtocolVersion = "2.0"
 
 type Server struct {
 	Store    *store.Store

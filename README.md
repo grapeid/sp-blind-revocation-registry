@@ -27,6 +27,20 @@ In short:
   verification.
 - **Blockchain anchoring is optional** and off by default.
 
+**Bulk proofs (protocol version 2.0).** The tree is a sparse Merkle tree of depth
+32 hashed with BLAKE3. An identifier's leaf index is the low 32 bits of the first
+eight bytes, big-endian, of `BLAKE3("brr:leaf:" || id)`, and its bucket is the top
+7 bits of that index. A leaf keeps every revoked identifier whose index it is:
+one identifier hashes as `BLAKE3("brr:leaf:" || id)`; two or more hash as
+`BLAKE3("brr:leafset:" || len(id) || id || …)` over the identifiers in ascending
+order, each length eight bytes big-endian. A bulk proof carries the whole bucket:
+`revoked_ids` is every revoked identifier in it, ascending; `subtree_root` is the
+bucket's node at depth 7; `siblings` are the 7 hashes that carry it to
+`merkle_root`, nearest the bucket first. A verifier rebuilds `subtree_root` from
+`revoked_ids`, so an identifier left out or added fails, then composes it to the
+signed root (`merkle.RevokedByProof`). Proofs from version 1.0 do not verify
+under 2.0.
+
 ## API
 
 | Method | Path | Purpose |
